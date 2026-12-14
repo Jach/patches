@@ -1,0 +1,157 @@
+diff --git a/thumbnail/directorythumbnail.json b/thumbnail/directorythumbnail.json
+index 2ec3451..dcae9ca 100644
+--- a/thumbnail/directorythumbnail.json
++++ b/thumbnail/directorythumbnail.json
+@@ -1,6 +1,7 @@
+ {
+-    "CacheThumbnail": false,
++    "CacheThumbnail": true,
+     "HandleSequences": true,
++    "ThumbnailerVersion": "2",
+     "KPlugin": {
+         "MimeTypes": [
+             "inode/directory"
+diff --git a/thumbnail/thumbnail.cpp b/thumbnail/thumbnail.cpp
+index c64e4af..915524c 100644
+--- a/thumbnail/thumbnail.cpp
++++ b/thumbnail/thumbnail.cpp
+@@ -50,6 +50,7 @@
+ #include <KIO/PreviewJob>
+ #include <KPluginFactory>
+ 
++#include <algorithm>
+ #include <limits>
+ 
+ #include "imagefilter.h"
+@@ -602,14 +603,61 @@ QImage ThumbnailProtocol::thumbForDirectory(const QString &directory)
+     int validThumbnails = 0;
+     int totalValidThumbs = -1;
+ 
+-    while (true) {
++    // The files the preview may show, in the order they are tried. Reading the directory always
++    // gives the same order (on ZFS a hash order), so taking the first few that can be previewed
++    // showed the same pictures forever, however many files were added. Instead the names are
++    // gathered (without reading the files themselves) and shuffled.
++    //
++    // The preview proper (sequence index 0) gets a new shuffle every time it is made. It is
++    // cached until the folder's contents change, so it stays put until then; dropping the cached
++    // preview (Dolphin's "Shuffle Folder Preview") picks new pictures. The pages shown while
++    // hovering are a fixed shuffle for the folder, so that they follow on from one another.
++    QStringList candidates;
++    {
++        // Enough to choose from in a huge folder without reading all of it.
++        constexpr int maxCandidates = 2000;
++        const QMimeDatabase db;
+         QDirIterator dir(directory, QDir::Files | QDir::Readable);
++        while (dir.hasNext() && candidates.size() < maxCandidates) {
++            if (wasKilled()) {
++                return QImage();
++            }
++            dir.next();
++            if (dir.fileInfo().isSymbolicLink()) {
++                // Skip symbolic links, as these may point to e.g. network file
++                // systems or other slow storage. The calling code already
++                // checks for the directory itself, and if it is fine any
++                // contained plain file is fine as well.
++                continue;
++            }
++            // Going by the name alone reads nothing. A name that says nothing is kept, and
++            // createSubThumbnail() looks at its content if it is tried.
++            const QMimeType mime = db.mimeTypeForFile(dir.fileName(), QMimeDatabase::MatchExtension);
++            if (!mime.isDefault()) {
++                const KPluginMetaData subPlugin = pluginForMimeType(mime.name());
++                if (!subPlugin.isValid() || !m_enabledPlugins.contains(subPlugin.pluginId())) {
++                    continue;
++                }
++            }
++            candidates.append(dir.filePath());
++        }
++    }
++    // Sorted first, so that the fixed shuffle does not depend on the order the directory is read in.
++    candidates.sort();
++    {
++        const bool isPreviewProper = int(sequenceIndex()) == 0;
++        QRandomGenerator orderGenerator(isPreviewProper ? QRandomGenerator::global()->generate() : quint32(qHash(directory)));
++        std::shuffle(candidates.begin(), candidates.end(), orderGenerator);
++    }
++
++    while (true) {
+         int skipped = 0;
++        qsizetype next = 0;
+ 
+         // Seed the random number generator so that it always returns the same result
+         // for the same directory and sequence-item
+         m_randomGenerator.seed(qHash(directory) + skipValidItems);
+-        while (dir.hasNext()) {
++        while (next < candidates.size()) {
+             if (wasKilled()) {
+                 return QImage();
+             }
+@@ -619,17 +667,9 @@ QImage ThumbnailProtocol::thumbForDirectory(const QString &directory)
+                 break;
+             }
+ 
+-            dir.next();
+-
+-            if (dir.fileInfo().isSymbolicLink()) {
+-                // Skip symbolic links, as these may point to e.g. network file
+-                // systems or other slow storage. The calling code already
+-                // checks for the directory itself, and if it is fine any
+-                // contained plain file is fine as well.
+-                continue;
+-            }
+-
+-            const auto fileSize = KIO::filesize_t(dir.fileInfo().size());
++            const QString &filePath = candidates.at(next++);
++            const QFileInfo fileInfo(filePath);
++            const auto fileSize = KIO::filesize_t(fileInfo.size());
+             if ((fileSize == 0) || (fileSize > m_maxFileSize)) {
+                 // don't create thumbnails for files that exceed
+                 // the maximum set file size or are empty
+@@ -637,7 +677,7 @@ QImage ThumbnailProtocol::thumbForDirectory(const QString &directory)
+             }
+ 
+             QImage subThumbnail;
+-            if (!createSubThumbnail(subThumbnail, dir.filePath(), segmentWidth, segmentHeight)) {
++            if (!createSubThumbnail(subThumbnail, filePath, segmentWidth, segmentHeight)) {
+                 continue;
+             }
+ 
+@@ -649,7 +689,7 @@ QImage ThumbnailProtocol::thumbForDirectory(const QString &directory)
+             drawSubThumbnail(p, subThumbnail, segmentWidth, segmentHeight, xPos, yPos, borderStrokeWidth);
+ 
+             if (hadFirstThumbnail.isEmpty()) {
+-                hadFirstThumbnail = dir.filePath();
++                hadFirstThumbnail = filePath;
+                 firstThumbnail = subThumbnail;
+             }
+ 
+@@ -665,7 +705,7 @@ QImage ThumbnailProtocol::thumbForDirectory(const QString &directory)
+             }
+         }
+ 
+-        if (!dir.hasNext() && totalValidThumbs < 0) {
++        if (next >= candidates.size() && totalValidThumbs < 0) {
+             // We iterated over the entire directory for the first time, so now we know how many thumbs
+             // were actually created.
+             totalValidThumbs = skipped + validThumbnails;
+@@ -822,6 +862,7 @@ bool ThumbnailProtocol::createSubThumbnail(QImage &thumbnail, const QString &fil
+         };
+ 
+         const int wants = std::max(segmentWidth, segmentHeight);
++        const QString sourceMTime = QString::number(QFileInfo(filePath).lastModified().toSecsSinceEpoch());
+         for (const auto &pool : pools) {
+             if (pool.minSize < wants) {
+                 continue;
+@@ -831,6 +872,11 @@ bool ThumbnailProtocol::createSubThumbnail(QImage &thumbnail, const QString &fil
+             }
+             // try in folders with higher image quality as well
+             if (thumbnail.load(m_thumbBasePath + pool.path + thumbName, "png")) {
++                // A thumbnail of the file as it was before it was last changed is no use.
++                if (thumbnail.text(QStringLiteral("Thumb::MTime")) != sourceMTime) {
++                    thumbnail = QImage();
++                    continue;
++                }
+                 thumbnail.setDevicePixelRatio(m_devicePixelRatio);
+                 break;
+             }

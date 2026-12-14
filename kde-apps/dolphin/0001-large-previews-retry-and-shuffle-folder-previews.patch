@@ -1,0 +1,326 @@
+diff --git a/src/dolphincontextmenu.cpp b/src/dolphincontextmenu.cpp
+index b9b6edd..db421bb 100644
+--- a/src/dolphincontextmenu.cpp
++++ b/src/dolphincontextmenu.cpp
+@@ -34,6 +34,9 @@
+ #include <QClipboard>
+ #include <QKeyEvent>
+ #include <QAction>
++#include <QPointer>
++
++#include <algorithm>
+ 
+ DolphinContextMenu::DolphinContextMenu(DolphinMainWindow *parent,
+                                        const KFileItem &fileInfo,
+@@ -331,6 +334,30 @@ void DolphinContextMenu::addItemContextMenu()
+         }
+     }
+ 
++    // insert 'Shuffle Folder Preview' entry if only local folders are selected and previews are shown
++    {
++        QPointer<DolphinView> view = m_mainWindow->activeViewContainer()->view();
++        bool onlyLocalFolders = view && view->previewsShown() && !m_selectedItems.isEmpty();
++        for (const KFileItem &item : std::as_const(m_selectedItems)) {
++            if (!onlyLocalFolders) {
++                break;
++            }
++            onlyLocalFolders = item.isDir() && !item.localPath().isEmpty();
++        }
++        if (onlyLocalFolders) {
++            const KFileItemList folders = m_selectedItems;
++            addSeparator();
++            addAction(QIcon::fromTheme(QStringLiteral("media-playlist-shuffle")),
++                      i18ncp("@action:inmenu", "Shuffle Folder Preview", "Shuffle Folder Previews", folders.count()),
++                      this,
++                      [view, folders]() {
++                          if (view) {
++                              view->shuffleFolderPreviews(folders);
++                          }
++                      });
++        }
++    }
++
+     // insert 'Properties...' entry
+     addSeparator();
+     QAction *propertiesAction = m_mainWindow->actionCollection()->action(QStringLiteral("properties"));
+@@ -376,6 +403,28 @@ void DolphinContextMenu::addViewportContextMenu()
+ 
+     addAdditionalActions(baseUrlProperties);
+ 
++    // Insert 'Shuffle All Folder Previews' if the view shows previews of local folders
++    {
++        QPointer<DolphinView> view = m_mainWindow->activeViewContainer()->view();
++        if (view && view->previewsShown()) {
++            const KFileItemList items = view->items();
++            const bool hasLocalFolder = std::any_of(items.cbegin(), items.cend(), [](const KFileItem &item) {
++                return item.isDir() && !item.localPath().isEmpty();
++            });
++            if (hasLocalFolder) {
++                addSeparator();
++                addAction(QIcon::fromTheme(QStringLiteral("media-playlist-shuffle")),
++                          i18nc("@action:inmenu", "Shuffle All Folder Previews"),
++                          this,
++                          [view]() {
++                              if (view) {
++                                  view->shuffleFolderPreviews(view->items());
++                              }
++                          });
++            }
++        }
++    }
++
+     addSeparator();
+ 
+     QAction *propertiesAction = m_mainWindow->actionCollection()->action(QStringLiteral("properties"));
+diff --git a/src/kitemviews/kfileitemlistview.cpp b/src/kitemviews/kfileitemlistview.cpp
+index 585a972..873d4ec 100644
+--- a/src/kitemviews/kfileitemlistview.cpp
++++ b/src/kitemviews/kfileitemlistview.cpp
+@@ -194,6 +194,13 @@ void KFileItemListView::setHoverSequenceState(const QUrl &itemUrl, int seqIdx)
+     }
+ }
+ 
++void KFileItemListView::refreshPreviews(const KFileItemList &items)
++{
++    if (m_modelRolesUpdater) {
++        m_modelRolesUpdater->refreshPreviews(items);
++    }
++}
++
+ KItemListWidgetCreatorBase *KFileItemListView::defaultWidgetCreator() const
+ {
+     return new KItemListWidgetCreator<KFileItemListWidget>();
+diff --git a/src/kitemviews/kfileitemlistview.h b/src/kitemviews/kfileitemlistview.h
+index 203daca..24a2157 100644
+--- a/src/kitemviews/kfileitemlistview.h
++++ b/src/kitemviews/kfileitemlistview.h
+@@ -72,6 +72,12 @@ public:
+      */
+     void setHoverSequenceState(const QUrl &itemUrl, int seqIdx);
+ 
++    /**
++     * Makes the previews of \a items again (e.g. after their cached
++     * previews have been dropped).
++     */
++    void refreshPreviews(const KFileItemList &items);
++
+ protected:
+     KItemListWidgetCreatorBase *defaultWidgetCreator() const override;
+     void initializeItemListWidget(KItemListWidget *item) override;
+diff --git a/src/kitemviews/kfileitemmodelrolesupdater.cpp b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+index 6f86e1b..1aa90b2 100644
+--- a/src/kitemviews/kfileitemmodelrolesupdater.cpp
++++ b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+@@ -432,6 +432,7 @@ void KFileItemModelRolesUpdater::slotItemsRemoved(const KItemRangeList &itemRang
+         m_state = Idle;
+ 
+         m_finishedItems.clear();
++        m_previewRetriedItems.clear();
+         m_pendingSortRoleItems.clear();
+         m_pendingIndexes.clear();
+         m_pendingPreviewItems.clear();
+@@ -592,6 +593,14 @@ void KFileItemModelRolesUpdater::slotPreviewFailed(const KFileItem &item)
+ 
+     const int index = m_model->index(item);
+     if (index >= 0) {
++        // A thumbnailer could have made this preview, so ask once more before giving up on it.
++        // It is made after the items still waiting, by when the disk is likely less busy.
++        if (!m_previewRetriedItems.contains(item) && hasThumbnailer(item)) {
++            m_previewRetriedItems.insert(item);
++            m_pendingPreviewItems.append(m_model->fileItem(index));
++            return;
++        }
++
+         QHash<QByteArray, QVariant> data;
+         data.insert("iconPixmap", QPixmap());
+ 
+@@ -1038,7 +1047,10 @@ QSize KFileItemModelRolesUpdater::cacheSize()
+     // by PreviewJob if a smaller size is requested. For images KFileItemModelRolesUpdater must
+     // do a downscaling anyhow because of the frame, so in this case only the provided
+     // cache sizes are requested.
+-    return (m_iconSize.width() > 128) || (m_iconSize.height() > 128) ? QSize(256, 256) : QSize(128, 128);
++    // Always ask for the large size (the "large" directory of the thumbnail cache), whatever the
++    // zoom level, and scale down here. Otherwise zooming across 128 pixels makes every preview
++    // again at the other size, and a folder's preview could show different pictures at each.
++    return (m_iconSize.width() > 256) || (m_iconSize.height() > 256) ? QSize(512, 512) : QSize(256, 256);
+ }
+ 
+ void KFileItemModelRolesUpdater::loadNextHoverSequencePreview()
+@@ -1407,10 +1419,50 @@ void KFileItemModelRolesUpdater::updateAllPreviews()
+         m_previewChangedDuringPausing = true;
+     } else {
+         m_finishedItems.clear();
++        m_previewRetriedItems.clear();
+         startUpdating();
+     }
+ }
+ 
++void KFileItemModelRolesUpdater::refreshPreviews(const KFileItemList &items)
++{
++    for (const KFileItem &item : items) {
++        if (m_model->index(item) < 0) {
++            continue;
++        }
++        m_finishedItems.remove(item);
++        m_previewRetriedItems.remove(item);
++        m_changedItems.insert(item);
++    }
++    // Requeues the items for a preview, or leaves them to startUpdating() when paused.
++    updateChangedItems();
++}
++
++bool KFileItemModelRolesUpdater::hasThumbnailer(const KFileItem &item) const
++{
++    const QMimeType mimeType = item.currentMimeType();
++    if (!mimeType.isValid()) {
++        return false;
++    }
++    const QList<KPluginMetaData> plugins = KIO::PreviewJob::availableThumbnailerPlugins();
++    for (const KPluginMetaData &plugin : plugins) {
++        if (!m_enabledPlugins.contains(plugin.pluginId())) {
++            continue;
++        }
++        const QStringList supportedTypes = plugin.mimeTypes();
++        for (const QString &supported : supportedTypes) {
++            if (supported.endsWith(QLatin1Char('*'))) {
++                if (mimeType.name().startsWith(QStringView(supported).chopped(1))) {
++                    return true;
++                }
++            } else if (mimeType.inherits(supported)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ void KFileItemModelRolesUpdater::killPreviewJob()
+ {
+     if (m_previewJob) {
+diff --git a/src/kitemviews/kfileitemmodelrolesupdater.h b/src/kitemviews/kfileitemmodelrolesupdater.h
+index 61e8518..d65bbe1 100644
+--- a/src/kitemviews/kfileitemmodelrolesupdater.h
++++ b/src/kitemviews/kfileitemmodelrolesupdater.h
+@@ -167,6 +167,12 @@ public:
+      */
+     void setHoverSequenceState(const QUrl &itemUrl, int seqIdx);
+ 
++    /**
++     * Makes the previews of \a items again, e.g. after their cached previews
++     * have been dropped. The current previews stay until the new ones arrive.
++     */
++    void refreshPreviews(const KFileItemList &items);
++
+ Q_SIGNALS:
+     void previewJobFinished(); // For unit testing
+ 
+@@ -342,6 +348,12 @@ private:
+ 
+ private:
+     QSize cacheSize();
++
++    /**
++     * True if an enabled thumbnailer handles the type of \a item, i.e. if
++     * a failed preview of it is worth another try.
++     */
++    bool hasThumbnailer(const KFileItem &item) const;
+     /**
+      * enqueue directory size counting for KFileItem item at index
+      */
+@@ -376,6 +388,11 @@ private:
+     // previews and other expensive roles are determined again.
+     QSet<KFileItem> m_finishedItems;
+ 
++    // Items whose preview failed once and has been asked for again. A preview
++    // that fails (e.g. times out while the disk is busy with other previews)
++    // would otherwise leave the plain icon until the folder is reloaded.
++    QSet<KFileItem> m_previewRetriedItems;
++
+     KFileItemModel *m_model;
+     QSize m_iconSize;
+     qreal m_devicePixelRatio;
+diff --git a/src/views/dolphinview.cpp b/src/views/dolphinview.cpp
+index d61858f..8ced011 100644
+--- a/src/views/dolphinview.cpp
++++ b/src/views/dolphinview.cpp
+@@ -63,7 +63,9 @@
+ #include <QActionGroup>
+ #include <QApplication>
+ #include <QClipboard>
++#include <QCryptographicHash>
+ #include <QDropEvent>
++#include <QFile>
+ #include <QGraphicsOpacityEffect>
+ #include <QGraphicsSceneDragDropEvent>
+ #include <QLabel>
+@@ -72,6 +74,7 @@
+ #include <QPixmapCache>
+ #include <QScrollBar>
+ #include <QSize>
++#include <QStandardPaths>
+ #include <QTimer>
+ #include <QToolTip>
+ #include <QVBoxLayout>
+@@ -443,6 +446,44 @@ KFileItemList DolphinView::items() const
+     return list;
+ }
+ 
++int DolphinView::shuffleFolderPreviews(const KFileItemList &items)
++{
++    // Where the patched KIO keeps folder previews, apart from the thumbnails of files
++    // (see FilePreviewJob::preparePluginForMimetype()).
++    const QString folderCache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QLatin1String("/thumbnails/kde-folders/");
++    static const QLatin1String tiers[] = {QLatin1String("normal/"), QLatin1String("large/"), QLatin1String("x-large/"), QLatin1String("xx-large/")};
++
++    KFileItemList folders;
++    for (const KFileItem &item : items) {
++        if (!item.isDir()) {
++            continue;
++        }
++        bool isLocal = false;
++        const QUrl url = item.mostLocalUrl(&isLocal);
++        if (!isLocal) {
++            continue;
++        }
++
++        // The cache is keyed on the URL KIO thumbnails, which for a symbolic link is its target.
++        QList<QByteArray> uris{url.toEncoded(QUrl::RemovePassword | QUrl::FullyEncoded)};
++        if (item.isLink() && !item.linkDest().isEmpty()) {
++            uris.append(QUrl::fromLocalFile(item.linkDest()).toEncoded(QUrl::FullyEncoded));
++        }
++        for (const QByteArray &uri : std::as_const(uris)) {
++            const QString name = QString::fromLatin1(QCryptographicHash::hash(uri, QCryptographicHash::Md5).toHex()) + QLatin1String(".png");
++            for (const QLatin1String &tier : tiers) {
++                QFile::remove(folderCache + tier + name);
++            }
++        }
++        folders.append(item);
++    }
++
++    if (!folders.isEmpty()) {
++        m_view->refreshPreviews(folders);
++    }
++    return folders.count();
++}
++
+ int DolphinView::itemsCount() const
+ {
+     return m_model->count();
+diff --git a/src/views/dolphinview.h b/src/views/dolphinview.h
+index 91cc30b..08c5604 100644
+--- a/src/views/dolphinview.h
++++ b/src/views/dolphinview.h
+@@ -149,6 +149,13 @@ public:
+      */
+     KFileItemList items() const;
+ 
++    /**
++     * Drops the cached previews of the local folders among \a items and
++     * makes them again, showing a new random choice of what they hold.
++     * Other items are ignored. Returns how many folders were shuffled.
++     */
++    int shuffleFolderPreviews(const KFileItemList &items);
++
+     /**
+      * @return The number of items. itemsCount() is faster in comparison
+      *         to items().count().

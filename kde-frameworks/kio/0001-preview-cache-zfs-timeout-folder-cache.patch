@@ -1,0 +1,59 @@
+diff --git a/src/gui/filepreviewjob.cpp b/src/gui/filepreviewjob.cpp
+index 6c9d393..b8ea0e8 100644
+--- a/src/gui/filepreviewjob.cpp
++++ b/src/gui/filepreviewjob.cpp
+@@ -127,14 +127,28 @@ void FilePreviewJob::start()
+     // Stop the timeout timer as soon as the job finishes.
+     connect(this, &KJob::finished, m_timeoutTimer, &QTimer::stop);
+ 
+-    m_timeoutTimer->start(5s);
++    // Five seconds is too short for a large picture on a slow disk, or a folder preview that
++    // reads several of them, while other previews compete for the same disk. A preview that
++    // times out is reported as failed and the view keeps the plain icon, so allow much longer.
++    // [PreviewSettings] PreviewTimeout in kdeglobals, in seconds; 0 or less turns it off.
++    const int timeoutSecs = KConfigGroup(KSharedConfig::openConfig(), QStringLiteral("PreviewSettings")).readEntry("PreviewTimeout", 60);
++    if (timeoutSecs > 0) {
++        m_timeoutTimer->start(std::chrono::seconds(timeoutSecs));
++    }
+ }
+ 
+ bool FilePreviewJob::preparePluginForMimetype(const QString &mimeType)
+ {
+-    auto setUpCaching = [this]() {
++    auto setUpCaching = [this, &mimeType]() {
+         const short cacheSize = ThumbnailCache::cacheSize(m_options.size);
+-        const QString thumbDir = ThumbnailCache::tierDir(cacheSize, m_options.devicePixelRatio);
++        const QString tierDir = ThumbnailCache::tierDir(cacheSize, m_options.devicePixelRatio);
++        // Folder previews are pictures of what a folder holds, kept apart from the thumbnails of
++        // files: they go stale when the folder's contents change rather than the folder itself,
++        // and they can be dropped (to pick new pictures) without losing any file's thumbnail.
++        // The folder's modification time, which any file added, removed or renamed in it
++        // changes, is what tells a current one from a stale one.
++        const bool isFolder = mimeType == QLatin1String("inode/directory");
++        const QString thumbDir = (isFolder && !tierDir.isEmpty()) ? QLatin1String("kde-folders/") + tierDir : tierDir;
+         if (thumbDir.isEmpty()) {
+             // No directory of the cache holds thumbnails this large, so this one is made for this
+             // request alone. An empty path is what tells the rest of the job that.
+@@ -151,6 +165,9 @@ bool FilePreviewJob::preparePluginForMimetype(const QString &mimeType)
+ 
+         QString thumbPath = m_setupData.thumbRoot + thumbDir;
+         QDir().mkpath(m_setupData.thumbRoot);
++        if (isFolder && !QDir(thumbPath).exists()) {
++            QDir(m_setupData.thumbRoot).mkdir(QStringLiteral("kde-folders"), QFile::ReadUser | QFile::WriteUser | QFile::ExeUser); // 0700
++        }
+         if (!QDir(thumbPath).exists() && !QDir(m_setupData.thumbRoot).mkdir(thumbDir, QFile::ReadUser | QFile::WriteUser | QFile::ExeUser)) { // 0700
+             qCWarning(KIO_GUI) << "couldn't create thumbnail dir " << thumbPath;
+         }
+@@ -485,6 +502,12 @@ FilePreviewJob::CachePolicy FilePreviewJob::canBeCached(const QString &path)
+             } else {
+                 shouldAllow = true;
+             }
++        } else {
++            // Solid knows nothing about this filesystem. That is the case for every ZFS dataset
++            // (and other filesystems udisks does not mount), each of which has a device id of its
++            // own, so refusing here would mean nothing on them is ever cached and every preview is
++            // made again in each session. Without a way to tell whether it is encrypted, cache it.
++            shouldAllow = true;
+         }
+     }
+     if (!isDifferentSystem) {

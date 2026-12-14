@@ -49,3 +49,15 @@ Some notes follow on what the patches do and what version they have most recentl
   normal png. In a directory with thousands of pngs, this change resulted in a
   huge speedup (over 14 minutes vs a couple seconds) and impacts things like
   firefox's save-as native file location dialog.
+* *kio-extras*, *kio*, and *kde-apps/dolphin* - 26.08.3, 6.31.0, 26.08.3 - These three patches are also
+  entirely AI driven and exist to support better thumbnail previews in dolphin.
+  Trivially a new right click context menu action is now there to shuffle which
+  thumbnails get shown in folder previews. Also randomly selects images in
+  folders to show the first time rather than just reading the first few.
+  Also caches the folder thumbnails.
+  Also adds some retry logic so thumbnails are shown more often instead of failing,
+  and increases the timeout from 5s to 60s since 5s can be too short under contention.
+  Also made it so it shares thumbnail cache with ~/.cache/thumbnails/
+  Also made it so it will cache thumbnails even if the directory is on a ZFS
+  mount point and even if the ZFS dataset is encrypted (and thus the thumbnails
+  could expose that info on an unencrypted home cache folder).
